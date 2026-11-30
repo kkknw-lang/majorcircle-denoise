@@ -3,8 +3,8 @@
  *
  * 2048/512 Hann STFT (same framing as the AI Mastering Engine's stft.js), with:
  *  - Noise estimate: either Auto (a low percentile of each bin's magnitude over
- *    the last HISTORY_SECONDS, bias-corrected to the noise's mean power) or a
- *    Learned profile captured from a noise-only passage.
+ *    the last HISTORY_SECONDS of non-silent audio, bias-corrected to the noise's
+ *    mean power) or a Learned profile captured from a noise-only passage.
  *  - Gain rule: Wiener gain from a decision-directed a-priori SNR
  *    (Ephraim & Malah), which keeps "musical noise" much lower than a hard gate.
  *  - Gain smoothing across neighbouring bins and over time (fast open, slow close).
@@ -39,7 +39,12 @@ constexpr double BAND_FREQS[NUM_BANDS] = { 60.0, 150.0, 400.0, 1000.0, 2500.0, 5
 constexpr double HISTORY_SECONDS = 8.0;
 constexpr int HISTORY_DECIMATION = 2;       // store every 2nd frame in the history
 constexpr int FLOOR_UPDATE_FRAMES = 8;      // every bin's floor is refreshed once per 8 frames (~85 ms)
-constexpr double MIN_HISTORY_SECONDS = 0.5; // Auto passes audio through until this much has been heard
+constexpr double MIN_HISTORY_SECONDS = 0.1; // Auto passes audio through until this much has been heard
+// Frames quieter than this (RMS) are digital silence -- e.g. what Logic feeds a plugin
+// while the transport is stopped -- and are kept out of the Auto history. Otherwise a
+// history full of silence reads as a zero noise floor, and denoising only starts once
+// real audio fills most of the window (several seconds after pressing play).
+constexpr double SILENCE_RMS_DB = -100.0;
 constexpr double MIN_LEARN_SECONDS = 0.25;  // a learned profile needs at least this much audio
 
 // For Gaussian noise each bin's magnitude is Rayleigh distributed, so its p-th
@@ -191,12 +196,13 @@ public:
             c.learnSum.fill (0.0);
             c.historyWrite = 0;
             c.historyFilled = 0;
+            c.slicesComputed = 0;
+            c.silent = true;
         }
         smoothedGain.fill (1.0);
         hopCount = 0;
         decimationCounter = 0;
         floorSlice = 0;
-        autoReady = false;
         learnFrames = 0;
         wasLearning = false;
     }
@@ -280,6 +286,10 @@ private:
         std::array<double, NUM_BINS> power {}, autoNoise {}, prevCleanPower {}, learnSum {};
         std::vector<float> history, scratch;
         int historyWrite = 0, historyFilled = 0;
+        int slicesComputed = 0; // floor slices computed since the history became usable
+        bool silent = true;
+
+        bool autoReady() const { return slicesComputed >= FLOOR_UPDATE_FRAMES; }
     };
 
     void processFrame()
@@ -289,11 +299,14 @@ private:
         for (int ch = 0; ch < nch; ++ch)
         {
             auto& c = channels[(size_t) ch];
+            double energy = 0.0;
             for (int i = 0; i < FRAME_SIZE; ++i)
             {
                 c.re[(size_t) i] = c.inBuf[(size_t) i] * window[(size_t) i];
                 c.im[(size_t) i] = 0.0;
+                energy += c.re[(size_t) i] * c.re[(size_t) i];
             }
+            c.silent = energy / windowEnergy < silenceMeanSquare;
             fft.forward (c.re.data(), c.im.data());
             for (int b = 0; b < NUM_BINS; ++b)
                 c.power[(size_t) b] = c.re[(size_t) b] * c.re[(size_t) b] + c.im[(size_t) b] * c.im[(size_t) b];
@@ -302,7 +315,8 @@ private:
         updateAutoNoise();
         updateLearning();
 
-        // Choose the noise estimate for this frame.
+        // Choose the noise estimate for this frame. A channel without one (Auto, not
+        // enough audio heard yet) is left out of the linked gain below.
         const double* noise[MAX_CHANNELS] = {};
         bool haveNoise = false;
         std::unique_lock<std::mutex> profileLock (profileMutex, std::try_to_lock);
@@ -312,11 +326,14 @@ private:
                 noise[ch] = learnedProfile[(size_t) ch].data();
             haveNoise = true;
         }
-        else if (autoReady)
+        else
         {
             for (int ch = 0; ch < nch; ++ch)
-                noise[ch] = channels[(size_t) ch].autoNoise.data();
-            haveNoise = true;
+                if (channels[(size_t) ch].autoReady())
+                {
+                    noise[ch] = channels[(size_t) ch].autoNoise.data();
+                    haveNoise = true;
+                }
         }
 
         const double smooth = std::clamp (params.smoothing, 0.0, 100.0) / 100.0;
@@ -333,6 +350,8 @@ private:
                 double g = 0.0;
                 for (int ch = 0; ch < nch; ++ch)
                 {
+                    if (noise[ch] == nullptr)
+                        continue;
                     auto& c = channels[(size_t) ch];
                     const double n = std::max (noise[ch][b] * thresholdPow, 1e-20);
                     const double post = c.power[(size_t) b] / n;
@@ -415,13 +434,13 @@ private:
             decimationCounter = 0;
 
         const int binsPerSlice = (NUM_BINS + FLOOR_UPDATE_FRAMES - 1) / FLOOR_UPDATE_FRAMES;
-        const int firstBin = floorSlice * binsPerSlice;
-        const int lastBin = std::min (NUM_BINS, firstBin + binsPerSlice);
+        const int sliceFirstBin = floorSlice * binsPerSlice;
+        const int sliceLastBin = std::min (NUM_BINS, sliceFirstBin + binsPerSlice);
 
         for (int ch = 0; ch < numChannels; ++ch)
         {
             auto& c = channels[(size_t) ch];
-            if (store)
+            if (store && ! c.silent)
             {
                 float* row = c.history.data() + (size_t) c.historyWrite * NUM_BINS;
                 for (int b = 0; b < NUM_BINS; ++b)
@@ -433,6 +452,13 @@ private:
             const int count = c.historyFilled;
             if (count < minHistory)
                 continue;
+
+            // The first estimate covers every bin at once, so denoising starts right away;
+            // after that one slice per frame keeps the CPU load even.
+            const bool firstEstimate = ! c.autoReady();
+            const int firstBin = firstEstimate ? 0 : sliceFirstBin;
+            const int lastBin = firstEstimate ? NUM_BINS : sliceLastBin;
+            c.slicesComputed = firstEstimate ? FLOOR_UPDATE_FRAMES : c.slicesComputed + 1;
 
             const double pos = (AUTO_PERCENTILE / 100.0) * (count - 1);
             const int lo = (int) std::floor (pos);
@@ -450,8 +476,6 @@ private:
             }
         }
 
-        if (floorSlice == FLOOR_UPDATE_FRAMES - 1 && channels[0].historyFilled >= minHistory)
-            autoReady = true;
         floorSlice = (floorSlice + 1) % FLOOR_UPDATE_FRAMES;
     }
 
@@ -499,7 +523,7 @@ private:
             for (int ch = 0; ch < numChannels; ++ch)
             {
                 in += channels[(size_t) ch].power[(size_t) b];
-                if (noise != nullptr)
+                if (noise != nullptr && noise[ch] != nullptr)
                     thr += noise[ch][b];
             }
             const double g = finalGain[(size_t) b];
@@ -519,7 +543,8 @@ private:
     std::array<double, NUM_BINS> bandPos {}, rawGain {}, smoothedGain {}, finalGain {};
     int hopCount = 0, decimationCounter = 0, floorSlice = 0;
     int historyCapacity = 16, minHistory = 4, minLearnFrames = 4;
-    bool autoReady = false;
+    double windowEnergy = FRAME_SIZE * 0.375; // sum of the squared Hann window
+    const double silenceMeanSquare = std::pow (10.0, SILENCE_RMS_DB / 10.0);
 
     int learnFrames = 0;
     bool wasLearning = false;

@@ -171,6 +171,30 @@ int main()
         check (hiDb > 20.0, "bands set to 100% reduce their noise");
     }
 
+    // 5b. Logic feeds digital silence while stopped. That must not delay denoising once
+    //     playback starts (it used to take ~6 s), and a replay after stopping must be instant.
+    {
+        const size_t stopped = (size_t) (10.0 * sr), played = (size_t) (2.0 * sr);
+        Stereo x { std::vector<float> (stopped + played + stopped + played, 0.0f), {} };
+        for (size_t i = 0; i < played; ++i)
+        {
+            x[0][stopped + i] = 0.01f * gauss (rng);
+            x[0][2 * stopped + played + i] = 0.01f * gauss (rng);
+        }
+        x[1] = x[0];
+        auto y = run (x, sr, mcd::Params {});
+        auto reductionAt = [&] (size_t start, double from, double to) {
+            const size_t a = start + (size_t) (from * sr), b = start + (size_t) (to * sr);
+            return db (rms (x[0], a, b) / rms (y[0], a + L, b + L));
+        };
+        const double first = reductionAt (stopped, 0.15, 0.5);
+        const double replay = reductionAt (2 * stopped + played, 0.0, 0.1);
+        std::printf ("      after 10 s of silence: noise -%.1f dB at 0.15-0.5 s; replay after stop: -%.1f dB in the first 0.1 s\n",
+                     first, replay);
+        check (first > 10.0, "denoising engages within 0.15 s of pressing play, even after silence");
+        check (replay > 14.0, "replaying after a stop is denoised immediately");
+    }
+
     // 6. Noise-only listen mode: denoised + removed = original.
     {
         mcd::Params p;

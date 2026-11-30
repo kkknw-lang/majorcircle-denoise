@@ -269,7 +269,7 @@ void DenoiseEditor::paint (juce::Graphics& g)
     g.drawText ("MajorCircle Denoise", 20, 12, 300, 26, juce::Justification::left);
     g.setColour (subtle);
     g.setFont (juce::FontOptions (12.0f));
-    g.drawText ("v2  |  spectral noise reduction", 20, 36, 300, 16, juce::Justification::left);
+    g.drawText ("v2.0.1  |  spectral noise reduction", 20, 36, 300, 16, juce::Justification::left);
 
     g.setColour (panel);
     g.fillRoundedRectangle (bandArea.toFloat(), 8.0f);

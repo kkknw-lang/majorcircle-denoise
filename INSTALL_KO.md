@@ -1,4 +1,4 @@
-# MajorCircle Denoise v2 설치 및 사용 방법 (Logic Pro)
+# MajorCircle Denoise v2.0.1 설치 및 사용 방법 (Logic Pro)
 
 ## 설치 (터미널에 한 번에 붙여넣기)
 1. 다운로드한 `MajorCircle-Denoise-mac.zip`을 더블클릭해서 압축을 푸세요.
@@ -32,7 +32,7 @@ f=$(find ~/Downloads ~/Desktop -maxdepth 4 -name "MajorCircle Denoise.component"
 3. 1초 이상 지난 뒤 **LEARN**을 다시 누르면 학습이 끝나요. 모드가 자동으로 **Learned**로 바뀌어요.
 4. 학습한 노이즈는 **Logic 프로젝트에 함께 저장**돼요.
 
-- **Auto 모드**: 최근 8초 동안의 소리로 노이즈를 계속 추정해요. 재생을 시작하고 0.5초쯤 지나야 효과가 걸려요.
+- **Auto 모드**: 최근 8초 동안의 소리(무음 제외)로 노이즈를 계속 추정해요. 플러그인을 처음 걸고 재생하면 약 0.1초 뒤부터 효과가 걸리고, 그 뒤로는 정지했다 다시 재생해도 바로 걸려요.
 - **Learned 모드**: 학습한 노이즈를 기준으로 지워요. 노이즈가 일정하다면 Auto보다 정확해요.
 
 ## 알아두면 좋은 점
