@@ -7,6 +7,7 @@ const juce::Colour panel { 0xff202228 };
 const juce::Colour grid { 0xff2e3038 };
 const juce::Colour accent { 0xff7c5cff };
 const juce::Colour noiseColour { 0xffff9f43 };
+const juce::Colour bandColour { 0xff2ec4b6 };
 const juce::Colour learnColour { 0xffff4d5e };
 const juce::Colour text { 0xffe8e8ee };
 const juce::Colour subtle { 0xff9a9aa8 };
@@ -33,6 +34,99 @@ float SpectrumView::freqToX (double freq, float width)
 }
 
 void SpectrumView::resized() {}
+
+juce::RangedAudioParameter* SpectrumView::bandParam (int band) const
+{
+    return processor.params.getParameter (DenoiseProcessor::bandParamId (band));
+}
+
+// Band amounts use the top 80% of the view: 100% at the top, 0% near the bottom.
+float SpectrumView::amountToY (float amountPercent) const
+{
+    const auto h = (float) getHeight();
+    return juce::jmap (amountPercent, 0.0f, 100.0f, h * 0.86f, h * 0.10f);
+}
+
+float SpectrumView::yToAmount (float y) const
+{
+    const auto h = (float) getHeight();
+    return juce::jlimit (0.0f, 100.0f, juce::jmap (y, h * 0.86f, h * 0.10f, 0.0f, 100.0f));
+}
+
+juce::Point<float> SpectrumView::nodePosition (int band) const
+{
+    const float amount = bandParam (band)->convertFrom0to1 (bandParam (band)->getValue());
+    return { freqToX (mcd::BAND_FREQS[band], (float) getWidth()), amountToY (amount) };
+}
+
+int SpectrumView::nodeAt (juce::Point<float> position) const
+{
+    int best = -1;
+    float bestDistance = 14.0f;
+    for (int b = 0; b < mcd::NUM_BANDS; ++b)
+    {
+        const float d = nodePosition (b).getDistanceFrom (position);
+        if (d < bestDistance)
+        {
+            best = b;
+            bestDistance = d;
+        }
+    }
+    return best;
+}
+
+void SpectrumView::mouseMove (const juce::MouseEvent& e)
+{
+    const int node = nodeAt (e.position);
+    if (node != hoveredNode)
+    {
+        hoveredNode = node;
+        setMouseCursor (node >= 0 ? juce::MouseCursor::UpDownResizeCursor : juce::MouseCursor::NormalCursor);
+        repaint();
+    }
+}
+
+void SpectrumView::mouseExit (const juce::MouseEvent&)
+{
+    hoveredNode = -1;
+    repaint();
+}
+
+void SpectrumView::mouseDown (const juce::MouseEvent& e)
+{
+    draggedNode = nodeAt (e.position);
+    if (draggedNode >= 0)
+        bandParam (draggedNode)->beginChangeGesture();
+}
+
+void SpectrumView::mouseDrag (const juce::MouseEvent& e)
+{
+    if (draggedNode < 0)
+        return;
+    auto* param = bandParam (draggedNode);
+    param->setValueNotifyingHost (param->convertTo0to1 (std::round (yToAmount (e.position.y))));
+    repaint();
+}
+
+void SpectrumView::mouseUp (const juce::MouseEvent&)
+{
+    if (draggedNode >= 0)
+        bandParam (draggedNode)->endChangeGesture();
+    draggedNode = -1;
+}
+
+void SpectrumView::mouseDoubleClick (const juce::MouseEvent& e)
+{
+    // Double-click a node to reset it to 100%.
+    const int node = nodeAt (e.position);
+    if (node < 0)
+        return;
+    auto* param = bandParam (node);
+    param->beginChangeGesture();
+    param->setValueNotifyingHost (param->convertTo0to1 (100.0f));
+    param->endChangeGesture();
+    repaint();
+}
 
 void SpectrumView::timerCallback()
 {
@@ -110,11 +204,6 @@ void SpectrumView::paint (juce::Graphics& g)
         g.drawHorizontalLine ((int) juce::jmap (db, MIN_DB, MAX_DB, h, 0.0f), 0.0f, w);
     }
 
-    // Band centres (the sliders below line up with these).
-    g.setColour (accent.withAlpha (0.25f));
-    for (double f : mcd::BAND_FREQS)
-        g.drawVerticalLine ((int) freqToX (f, w), 0.0f, h);
-
     g.setColour (subtle.withAlpha (0.28f));
     g.fillPath (makeCurve (inputDb, true));
 
@@ -129,6 +218,48 @@ void SpectrumView::paint (juce::Graphics& g)
 
     g.setColour (accent);
     g.strokePath (makeCurve (outputDb, false), juce::PathStrokeType (1.8f));
+
+    // Band reduction curve with draggable nodes.
+    juce::Path bandCurve;
+    for (int b = 0; b < mcd::NUM_BANDS; ++b)
+    {
+        const auto p = nodePosition (b);
+        if (b == 0)
+        {
+            bandCurve.startNewSubPath (0.0f, p.y);
+            bandCurve.lineTo (p);
+        }
+        else
+        {
+            bandCurve.lineTo (p);
+        }
+    }
+    bandCurve.lineTo (w, nodePosition (mcd::NUM_BANDS - 1).y);
+    g.setColour (bandColour.withAlpha (0.8f));
+    g.strokePath (bandCurve, juce::PathStrokeType (1.5f));
+
+    g.setFont (juce::FontOptions (11.0f, juce::Font::bold));
+    for (int b = 0; b < mcd::NUM_BANDS; ++b)
+    {
+        const auto p = nodePosition (b);
+        const bool active = b == hoveredNode || b == draggedNode;
+        const float r = active ? 7.0f : 5.0f;
+        g.setColour (panel);
+        g.fillEllipse (p.x - r - 1.5f, p.y - r - 1.5f, 2.0f * r + 3.0f, 2.0f * r + 3.0f);
+        g.setColour (bandColour);
+        g.fillEllipse (p.x - r, p.y - r, 2.0f * r, 2.0f * r);
+        if (active)
+        {
+            const auto value = juce::String (DenoiseProcessor::bandName (b)) + " Hz: "
+                              + juce::String (juce::roundToInt (bandParam (b)->convertFrom0to1 (bandParam (b)->getValue()))) + "%";
+            const auto box = juce::Rectangle<float> (p.x - 48.0f, p.y - 30.0f, 96.0f, 18.0f)
+                                 .withX (juce::jlimit (2.0f, w - 98.0f, p.x - 48.0f));
+            g.setColour (background.withAlpha (0.9f));
+            g.fillRoundedRectangle (box, 4.0f);
+            g.setColour (text);
+            g.drawText (value, box, juce::Justification::centred);
+        }
+    }
 
     g.setFont (juce::FontOptions (10.5f));
     for (float db = -100.0f; db <= -20.0f; db += 20.0f)
@@ -147,10 +278,12 @@ void SpectrumView::paint (juce::Graphics& g)
         g.setColour (text);
         g.drawText (name, x + 19, 4, 120, 14, juce::Justification::left);
     };
-    const int lx = getWidth() - 330;
+    g.setFont (juce::FontOptions (10.5f));
+    const int lx = getWidth() - 500;
     legend (lx, subtle, "Input");
-    legend (lx + 80, noiseColour, "Noise threshold");
-    legend (lx + 210, accent, "Output");
+    legend (lx + 70, noiseColour, "Noise threshold");
+    legend (lx + 190, accent, "Output");
+    legend (lx + 265, bandColour, "Band reduction (drag)");
 }
 
 //==============================================================================
@@ -213,7 +346,10 @@ DenoiseEditor::DenoiseEditor (DenoiseProcessor& p)
         k.slider.setTooltip ("How much of the Reduction to apply around " + DenoiseProcessor::bandName (b) + " Hz");
         addAndMakeVisible (k.slider);
         k.attachment = std::make_unique<SliderAttachment> (p.params, DenoiseProcessor::bandParamId (b), k.slider);
-        k.slider.onValueChange = [this] { repaint (bandArea); };
+        k.slider.onValueChange = [this] {
+            repaint (bandArea);
+            spectrum.repaint();
+        };
         k.label.setText (DenoiseProcessor::bandName (b), juce::dontSendNotification);
         k.label.setJustificationType (juce::Justification::centred);
         k.label.setColour (juce::Label::textColourId, text);
@@ -256,7 +392,7 @@ void DenoiseEditor::timerCallback()
         status = modeBox.getSelectedItemIndex() == 1 ? "Using learned noise profile" : "Learned profile stored (select Learned to use it)";
     else
         status = modeBox.getSelectedItemIndex() == 1 ? "No profile yet: press LEARN on a noise-only part (Auto until then)"
-                                                     : "Auto: tracking the noise floor of the last 8 seconds";
+                                                     : "Auto: noise floor tracked continuously, from the first note";
     profileStatus.setText (status, juce::dontSendNotification);
 }
 
@@ -269,7 +405,7 @@ void DenoiseEditor::paint (juce::Graphics& g)
     g.drawText ("MajorCircle Denoise", 20, 12, 300, 26, juce::Justification::left);
     g.setColour (subtle);
     g.setFont (juce::FontOptions (12.0f));
-    g.drawText ("v2.0.1  |  spectral noise reduction", 20, 36, 300, 16, juce::Justification::left);
+    g.drawText ("v3.0  |  hiss & noise reduction", 20, 36, 300, 16, juce::Justification::left);
 
     g.setColour (panel);
     g.fillRoundedRectangle (bandArea.toFloat(), 8.0f);
@@ -312,12 +448,13 @@ void DenoiseEditor::resized()
     area.removeFromTop (10);
     bandArea = area.removeFromTop (150);
 
-    // Band sliders sit under their centre frequency on the spectrum.
-    const int sliderWidth = 40;
+    // Band sliders, evenly spaced (the nodes on the spectrum show where each band sits).
+    const int sliderWidth = 36;
+    const auto row = bandArea.reduced (16, 0);
+    const float pitch = (float) row.getWidth() / mcd::NUM_BANDS;
     for (int b = 0; b < mcd::NUM_BANDS; ++b)
     {
-        const float x = (float) spectrumArea.getX() + SpectrumView::freqToX (mcd::BAND_FREQS[b], (float) spectrumArea.getWidth());
-        const int left = juce::jlimit (bandArea.getX() + 4, bandArea.getRight() - sliderWidth - 4, (int) x - sliderWidth / 2);
+        const int left = row.getX() + (int) (pitch * (b + 0.5f)) - sliderWidth / 2;
         auto& k = bandSliders[(size_t) b];
         k.label.setBounds (left - 10, bandArea.getY() + 22, sliderWidth + 20, 16);
         k.slider.setBounds (left, bandArea.getY() + 40, sliderWidth, 88);

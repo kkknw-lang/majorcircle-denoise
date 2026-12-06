@@ -33,7 +33,7 @@ public:
     void getStateInformation (juce::MemoryBlock& destData) override;
     void setStateInformation (const void* data, int sizeInBytes) override;
 
-    static juce::String bandParamId (int band) { return "band" + juce::String (band + 1); }
+    static juce::String bandParamId (int band) { return "band" + juce::String ((int) mcd::BAND_FREQS[band]); }
     static juce::String bandName (int band);
 
     juce::AudioProcessorValueTreeState params;

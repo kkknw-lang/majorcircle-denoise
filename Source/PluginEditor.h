@@ -11,14 +11,29 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
 
-    /** Horizontal position of a frequency, shared with the band sliders. */
+    // The band-reduction nodes drawn over the spectrum can be dragged up and down.
+    void mouseMove (const juce::MouseEvent&) override;
+    void mouseExit (const juce::MouseEvent&) override;
+    void mouseDown (const juce::MouseEvent&) override;
+    void mouseDrag (const juce::MouseEvent&) override;
+    void mouseUp (const juce::MouseEvent&) override;
+    void mouseDoubleClick (const juce::MouseEvent&) override;
+
+    /** Horizontal position of a frequency. */
     static float freqToX (double freq, float width);
 
 private:
     void timerCallback() override;
     juce::Path makeCurve (const std::vector<float>& db, bool closed) const;
 
+    juce::RangedAudioParameter* bandParam (int band) const;
+    float amountToY (float amountPercent) const;
+    float yToAmount (float y) const;
+    juce::Point<float> nodePosition (int band) const;
+    int nodeAt (juce::Point<float> position) const;
+
     DenoiseProcessor& processor;
+    int hoveredNode = -1, draggedNode = -1;
     mcd::Analysis analysis;
     std::vector<float> inputDb, outputDb, thresholdDb;
     bool hasThreshold = false;

@@ -1,19 +1,25 @@
 /**
- * MajorCircle Denoise v2 — streaming spectral noise reduction.
+ * MajorCircle Denoise v3 — streaming spectral noise reduction, tuned for hiss in
+ * finished mixes.
  *
- * 2048/512 Hann STFT (same framing as the AI Mastering Engine's stft.js), with:
- *  - Noise estimate: either Auto (a low percentile of each bin's magnitude over
- *    the last HISTORY_SECONDS of non-silent audio, bias-corrected to the noise's
- *    mean power) or a Learned profile captured from a noise-only passage.
- *  - Gain rule: Wiener gain from a decision-directed a-priori SNR
- *    (Ephraim & Malah), which keeps "musical noise" much lower than a hard gate.
+ * 2048/512 Hann STFT, with:
+ *  - Noise estimate: either Auto (minimum statistics: the bias-compensated
+ *    minimum of each bin's smoothed power over the last MIN_WINDOW_SECONDS,
+ *    then median-smoothed across frequency) or a Learned profile captured from a
+ *    noise-only passage. Auto starts from the very first non-silent frame and
+ *    can only fall quickly, so it is usable at once and settles within a second.
+ *  - Gain rule: Wiener gain from a decision-directed a-priori SNR (Ephraim &
+ *    Malah), raised wherever the noise is already masked by the music (a
+ *    Bark-band spreading model), so only audible noise is removed and the
+ *    music underneath is left alone.
  *  - Gain smoothing across neighbouring bins and over time (fast open, slow close).
  *  - Per-band reduction depth (NUM_BANDS bands, log-frequency interpolated).
  *  - Gains are linked across channels (max per bin) so the stereo image holds.
  *
- * v1 ported denoise.js exactly; its floor (15-32th percentile magnitude used
- * directly as the gate threshold) sits well below the noise's typical level,
- * so most noise passed. The bias correction below is what fixes that.
+ * History: v1 ported the website's denoise.js (gate under a 15-32th percentile
+ * floor: too weak). v2 used a bias-corrected 20th percentile over 8 s with a
+ * plain Wiener gain; on real mixes that over-estimated the noise inside the music
+ * and took 2-5 dB off the music itself while leaving hiss audible.
  *
  * No JUCE dependency, so it can be unit-tested on any machine.
  */
@@ -33,24 +39,16 @@ constexpr int FRAME_SIZE = 2048;
 constexpr int HOP_SIZE = 512; // 75% overlap
 constexpr int NUM_BINS = FRAME_SIZE / 2 + 1;
 constexpr int MAX_CHANNELS = 2;
-constexpr int NUM_BANDS = 8;
-constexpr double BAND_FREQS[NUM_BANDS] = { 60.0, 150.0, 400.0, 1000.0, 2500.0, 5000.0, 10000.0, 16000.0 };
+constexpr int NUM_BANDS = 10;
+constexpr double BAND_FREQS[NUM_BANDS] = { 40.0, 100.0, 250.0, 600.0, 1200.0, 2500.0, 5000.0, 8000.0, 12000.0, 16000.0 };
 
-constexpr double HISTORY_SECONDS = 8.0;
-constexpr int HISTORY_DECIMATION = 2;       // store every 2nd frame in the history
-constexpr int FLOOR_UPDATE_FRAMES = 8;      // every bin's floor is refreshed once per 8 frames (~85 ms)
-constexpr double MIN_HISTORY_SECONDS = 0.1; // Auto passes audio through until this much has been heard
 // Frames quieter than this (RMS) are digital silence -- e.g. what Logic feeds a plugin
-// while the transport is stopped -- and are kept out of the Auto history. Otherwise a
-// history full of silence reads as a zero noise floor, and denoising only starts once
-// real audio fills most of the window (several seconds after pressing play).
+// while the transport is stopped -- and do not update the Auto estimate. Otherwise
+// silence would read as a zero noise floor.
 constexpr double SILENCE_RMS_DB = -100.0;
-constexpr double MIN_LEARN_SECONDS = 0.25;  // a learned profile needs at least this much audio
+constexpr double MIN_LEARN_SECONDS = 0.25; // a learned profile needs at least this much audio
 
-// For Gaussian noise each bin's magnitude is Rayleigh distributed, so its p-th
-// percentile m relates to the mean power by  E|X|^2 = m^2 / -ln(1 - p).
-constexpr double AUTO_PERCENTILE = 20.0;
-const double PERCENTILE_TO_POWER = 1.0 / -std::log (1.0 - AUTO_PERCENTILE / 100.0);
+constexpr int NUM_BARK_BANDS = 26;
 
 /** Iterative radix-2 Cooley-Tukey FFT, in place (port of fft.js, with tables). */
 class FFT
@@ -123,12 +121,30 @@ private:
 struct Params
 {
     double thresholdDb = 3.0;  // how far above the noise estimate a bin must be to count as signal
-    double reductionDb = 20.0; // maximum attenuation of noise
+    double reductionDb = 30.0; // maximum attenuation of noise
     double smoothing = 50.0;   // 0..100: higher = fewer artefacts, slower response
-    std::array<double, NUM_BANDS> bandAmount { 100, 100, 100, 100, 100, 100, 100, 100 }; // % of reductionDb
+    std::array<double, NUM_BANDS> bandAmount { 100, 100, 100, 100, 100, 100, 100, 100, 100, 100 }; // % of reductionDb
     bool useLearned = false;
     bool learning = false;
     bool noiseOnly = false; // output the removed part instead
+};
+
+/** Internal algorithm settings. Fixed in the plugin; the offline evaluation sweeps them. */
+struct Tuning
+{
+    double minWindowSeconds = 2.0;  // minimum-statistics search window
+    double psdSmoothing = 0.8;      // per-frame smoothing of the power before taking minima
+    double minBias = 0.0;           // E|N|^2 / E[min]; 0 = automatic (calibrated on white noise, see prepare())
+    double noiseMedianOctaves = 0.33; // width of the across-frequency smoothing of the Auto estimate (0 = off)
+    double noiseFreqPercentile = 50.0; // percentile taken across that width (50 = median; lower finds the gaps between harmonics)
+    // Hiss is broadband and smooth, but in a full mix the low end is never quiet enough
+    // to see it, so the raw estimate there is the music itself. Below the reference
+    // band (whose median level is trusted) the Auto estimate may rise by at most this
+    // slope (dB/octave) going down in frequency; < 0 disables.
+    double maxTiltDbPerOctave = 1.5;
+    double tiltReferenceHz = 4000.0; // reference band: one octave up from here
+    bool masking = true;
+    double maskOffsetDb = 20.0;     // masking threshold sits this far below the spread music energy
 };
 
 /** Spectrum snapshot for the editor (powers, averaged over channels). */
@@ -144,6 +160,8 @@ class Denoiser
 public:
     Denoiser() : fft (FRAME_SIZE) {}
 
+    Tuning tuning;
+
     void prepare (double newSampleRate, int newNumChannels)
     {
         sampleRate = newSampleRate;
@@ -155,14 +173,18 @@ public:
             window[(size_t) i] = 0.5 - 0.5 * std::cos (2.0 * M_PI * i / FRAME_SIZE);
 
         const double framesPerSecond = sampleRate / HOP_SIZE;
-        historyCapacity = std::max (16, (int) std::lround (HISTORY_SECONDS * framesPerSecond / HISTORY_DECIMATION));
-        minHistory = std::max (4, (int) std::lround (MIN_HISTORY_SECONDS * framesPerSecond / HISTORY_DECIMATION));
+        subWindowFrames = std::max (1, (int) std::lround (tuning.minWindowSeconds * framesPerSecond / NUM_SUBWINDOWS));
+        // The minimum of more frames sits lower. Fitted to white-noise calibration runs at
+        // 44.1/48/88.2/96 kHz with the default tuning (3.34 / 3.37 / 3.73 / 3.79).
+        minBias = tuning.minBias > 0.0 ? tuning.minBias
+                                       : 0.214 + 0.603 * std::log ((double) subWindowFrames * NUM_SUBWINDOWS);
         minLearnFrames = std::max (4, (int) std::lround (MIN_LEARN_SECONDS * framesPerSecond));
 
-        // Each bin's position on the band axis (0 .. NUM_BANDS-1), interpolated in log frequency.
         for (int b = 0; b < NUM_BINS; ++b)
         {
             const double f = b * sampleRate / FRAME_SIZE;
+
+            // Position on the band axis (0 .. NUM_BANDS-1), interpolated in log frequency.
             double pos = 0.0;
             if (f >= BAND_FREQS[NUM_BANDS - 1])
                 pos = NUM_BANDS - 1;
@@ -174,13 +196,37 @@ public:
                         break;
                     }
             bandPos[(size_t) b] = pos;
+
+            // Critical band (Bark) of each bin, for the masking model.
+            const double bark = 13.0 * std::atan (0.00076 * f) + 3.5 * std::atan ((f / 7500.0) * (f / 7500.0));
+            barkOf[(size_t) b] = std::clamp ((int) bark, 0, NUM_BARK_BANDS - 1);
+
+            // Largest allowed level below the reference band, relative to it (power ratio).
+            if (b >= 1)
+                tiltCap[(size_t) b] = std::pow (10.0, std::max (0.0, tuning.maxTiltDbPerOctave) * std::log2 (tuning.tiltReferenceHz / f) / 10.0);
+
+            // Across-frequency median window for the Auto estimate.
+            const double half = std::pow (2.0, tuning.noiseMedianOctaves / 2.0);
+            medianLo[(size_t) b] = std::clamp (std::min ((int) std::floor (b / half), b - 2), 1, NUM_BINS - 1);
+            medianHi[(size_t) b] = std::clamp (std::max ((int) std::ceil (b * half), b + 2), 1, NUM_BINS - 1);
         }
 
-        for (auto& c : channels)
-        {
-            c.history.assign ((size_t) historyCapacity * NUM_BINS, 0.0f);
-            c.scratch.resize ((size_t) historyCapacity);
-        }
+        refLo = std::clamp ((int) std::lround (tuning.tiltReferenceHz * FRAME_SIZE / sampleRate), 1, NUM_BINS - 1);
+        refHi = std::clamp ((int) std::lround (2.0 * tuning.tiltReferenceHz * FRAME_SIZE / sampleRate), 1, NUM_BINS - 1);
+
+        barkBins.fill (0);
+        for (int b = 0; b < NUM_BINS; ++b)
+            ++barkBins[(size_t) barkOf[(size_t) b]];
+
+        // Schroeder spreading function between critical bands, as a power ratio.
+        for (int i = 0; i < NUM_BARK_BANDS; ++i)
+            for (int j = 0; j < NUM_BARK_BANDS; ++j)
+            {
+                const double dz = i - j + 0.474;
+                const double db = 15.81 + 7.5 * dz - 17.5 * std::sqrt (1.0 + dz * dz);
+                spreading[(size_t) i][(size_t) j] = std::pow (10.0, db / 10.0);
+            }
+
         reset();
     }
 
@@ -192,17 +238,25 @@ public:
             c.outBuf.fill (0.0f);
             c.dryBuf.fill (0.0f);
             c.autoNoise.fill (0.0);
+            c.cappedNoise.fill (0.0);
             c.prevCleanPower.fill (0.0);
             c.learnSum.fill (0.0);
-            c.historyWrite = 0;
-            c.historyFilled = 0;
-            c.slicesComputed = 0;
+            c.smoothedPower.fill (0.0);
+            c.currentMin.fill (HUGE_VAL);
+            for (auto& m : c.subwindowMin)
+                m.fill (HUGE_VAL);
+            c.subwindowFrame = 0;
+            c.subwindowWrite = 0;
+            c.started = false;
+            c.medianReady = false;
             c.silent = true;
+            c.framesSinceSilence = 0;
         }
         smoothedGain.fill (1.0);
+        maskThreshold.fill (0.0);
         hopCount = 0;
-        decimationCounter = 0;
-        floorSlice = 0;
+        subwindowCounter = 0;
+        medianSlice = 0;
         learnFrames = 0;
         wasLearning = false;
     }
@@ -267,6 +321,9 @@ public:
         learnedReady = false;
     }
 
+    /** Gains applied to the most recent frame (for tests and offline evaluation). */
+    const std::array<double, NUM_BINS>& lastFrameGains() const { return finalGain; }
+
     /** Copies the latest spectrum snapshot. Returns false if the audio thread held it. */
     bool getAnalysis (Analysis& dest)
     {
@@ -278,18 +335,23 @@ public:
     }
 
 private:
+    static constexpr int NUM_SUBWINDOWS = 8;
+
     struct Channel
     {
         std::array<float, FRAME_SIZE> inBuf {}, outBuf {};
         std::array<float, HOP_SIZE> dryBuf {};
         std::array<double, FRAME_SIZE> re {}, im {};
-        std::array<double, NUM_BINS> power {}, autoNoise {}, prevCleanPower {}, learnSum {};
-        std::vector<float> history, scratch;
-        int historyWrite = 0, historyFilled = 0;
-        int slicesComputed = 0; // floor slices computed since the history became usable
-        bool silent = true;
+        std::array<double, NUM_BINS> power {}, autoNoise {}, cappedNoise {}, prevCleanPower {}, learnSum {};
 
-        bool autoReady() const { return slicesComputed >= FLOOR_UPDATE_FRAMES; }
+        // Minimum statistics.
+        std::array<double, NUM_BINS> smoothedPower {}, currentMin {}, rawNoise {};
+        std::array<std::array<double, NUM_BINS>, NUM_SUBWINDOWS> subwindowMin {};
+        int subwindowFrame = 0, subwindowWrite = 0;
+        bool started = false;     // has heard non-silent audio
+        bool medianReady = false; // every bin's median has been computed once
+        bool silent = true;
+        int framesSinceSilence = 0; // frames after silence still contain part of it
     };
 
     void processFrame()
@@ -315,8 +377,8 @@ private:
         updateAutoNoise();
         updateLearning();
 
-        // Choose the noise estimate for this frame. A channel without one (Auto, not
-        // enough audio heard yet) is left out of the linked gain below.
+        // Choose the noise estimate for this frame. A channel without one (Auto, nothing
+        // but silence heard yet) is left out of the linked gain below.
         const double* noise[MAX_CHANNELS] = {};
         bool haveNoise = false;
         std::unique_lock<std::mutex> profileLock (profileMutex, std::try_to_lock);
@@ -329,9 +391,9 @@ private:
         else
         {
             for (int ch = 0; ch < nch; ++ch)
-                if (channels[(size_t) ch].autoReady())
+                if (channels[(size_t) ch].started)
                 {
-                    noise[ch] = channels[(size_t) ch].autoNoise.data();
+                    noise[ch] = channels[(size_t) ch].cappedNoise.data();
                     haveNoise = true;
                 }
         }
@@ -345,9 +407,13 @@ private:
         if (haveNoise)
         {
             // Wiener gain per bin, linked across channels (the most open channel wins).
+            int used = 0;
+            for (int ch = 0; ch < nch; ++ch)
+                if (noise[ch] != nullptr)
+                    ++used;
             for (int b = 0; b < NUM_BINS; ++b)
             {
-                double g = 0.0;
+                double g = 0.0, clean = 0.0, noisePower = 0.0;
                 for (int ch = 0; ch < nch; ++ch)
                 {
                     if (noise[ch] == nullptr)
@@ -357,9 +423,16 @@ private:
                     const double post = c.power[(size_t) b] / n;
                     const double prior = ddAlpha * c.prevCleanPower[(size_t) b] / n + (1.0 - ddAlpha) * std::max (post - 1.0, 0.0);
                     g = std::max (g, prior / (1.0 + prior));
+                    clean += prior * n; // decision-directed music power: steady, unlike |X|^2 - N
+                    noisePower += n;
                 }
                 rawGain[(size_t) b] = g;
+                cleanEstimate[(size_t) b] = clean / used;
+                meanNoise[(size_t) b] = noisePower / used;
             }
+
+            if (tuning.masking)
+                applyMasking();
 
             // Smooth across neighbouring bins.
             for (int b = 0; b < NUM_BINS; ++b)
@@ -426,57 +499,146 @@ private:
         }
     }
 
-    /** Rolling per-bin percentile -> mean noise power, one slice of bins per frame. */
+    /**
+     * Raises each bin's gain to the point where the noise left in it would sit under
+     * the masking threshold of the music around it: noise the music already hides is
+     * left alone, so the music in those bins is not touched either.
+     */
+    void applyMasking()
+    {
+        // Music energy per critical band, from the per-bin estimate made with the gains.
+        std::array<double, NUM_BARK_BANDS> bandEnergy {};
+        for (int b = 0; b < NUM_BINS; ++b)
+            bandEnergy[(size_t) barkOf[(size_t) b]] += cleanEstimate[(size_t) b];
+
+        // Spread across critical bands, step down by the offset, share out per bin.
+        const double offset = std::pow (10.0, -tuning.maskOffsetDb / 10.0);
+        std::array<double, NUM_BARK_BANDS> bandThreshold {};
+        for (int i = 0; i < NUM_BARK_BANDS; ++i)
+        {
+            double sum = 0.0;
+            for (int j = 0; j < NUM_BARK_BANDS; ++j)
+                sum += bandEnergy[(size_t) j] * spreading[(size_t) i][(size_t) j];
+            bandThreshold[(size_t) i] = sum * offset / std::max (1, barkBins[(size_t) i]);
+        }
+
+        for (int b = 0; b < NUM_BINS; ++b)
+        {
+            const double t = bandThreshold[(size_t) barkOf[(size_t) b]];
+            // Short forward masking: the threshold decays rather than drops.
+            double& m = maskThreshold[(size_t) b];
+            m = std::max (t, m * 0.5);
+            const double g = std::sqrt (m / std::max (meanNoise[(size_t) b], 1e-20));
+            rawGain[(size_t) b] = std::max (rawGain[(size_t) b], std::min (1.0, g));
+        }
+    }
+
+    /**
+     * Minimum statistics (Martin 2001, simplified): track each bin's minimum smoothed
+     * power over NUM_SUBWINDOWS sub-windows, compensate the minimum's bias, then
+     * median-smooth across frequency so music peaks do not leak into the estimate.
+     */
     void updateAutoNoise()
     {
-        const bool store = ++decimationCounter >= HISTORY_DECIMATION;
-        if (store)
-            decimationCounter = 0;
-
-        const int binsPerSlice = (NUM_BINS + FLOOR_UPDATE_FRAMES - 1) / FLOOR_UPDATE_FRAMES;
-        const int sliceFirstBin = floorSlice * binsPerSlice;
-        const int sliceLastBin = std::min (NUM_BINS, sliceFirstBin + binsPerSlice);
+        const double a = tuning.psdSmoothing;
+        const bool subwindowDone = ++subwindowCounter >= subWindowFrames;
+        if (subwindowDone)
+            subwindowCounter = 0;
 
         for (int ch = 0; ch < numChannels; ++ch)
         {
             auto& c = channels[(size_t) ch];
-            if (store && ! c.silent)
-            {
-                float* row = c.history.data() + (size_t) c.historyWrite * NUM_BINS;
-                for (int b = 0; b < NUM_BINS; ++b)
-                    row[b] = (float) std::sqrt (c.power[(size_t) b]);
-                c.historyWrite = (c.historyWrite + 1) % historyCapacity;
-                c.historyFilled = std::min (c.historyFilled + 1, historyCapacity);
-            }
-
-            const int count = c.historyFilled;
-            if (count < minHistory)
+            // A frame straddling the start of the audio is partly silence, which would
+            // drag the minimum (and so the estimate) far below the real noise.
+            c.framesSinceSilence = c.silent ? 0 : c.framesSinceSilence + 1;
+            if (c.framesSinceSilence < FRAME_SIZE / HOP_SIZE)
                 continue;
 
-            // The first estimate covers every bin at once, so denoising starts right away;
-            // after that one slice per frame keeps the CPU load even.
-            const bool firstEstimate = ! c.autoReady();
-            const int firstBin = firstEstimate ? 0 : sliceFirstBin;
-            const int lastBin = firstEstimate ? NUM_BINS : sliceLastBin;
-            c.slicesComputed = firstEstimate ? FLOOR_UPDATE_FRAMES : c.slicesComputed + 1;
-
-            const double pos = (AUTO_PERCENTILE / 100.0) * (count - 1);
-            const int lo = (int) std::floor (pos);
-            const double frac = pos - lo;
-            for (int b = firstBin; b < lastBin; ++b)
+            if (! c.started)
             {
-                for (int f = 0; f < count; ++f)
-                    c.scratch[(size_t) f] = c.history[(size_t) f * NUM_BINS + (size_t) b];
-                auto first = c.scratch.begin(), last = c.scratch.begin() + count;
-                std::nth_element (first, first + lo, last);
-                const double vLo = c.scratch[(size_t) lo];
-                const double vHi = (frac > 0.0 && lo + 1 < count) ? *std::min_element (first + lo + 1, last) : vLo;
-                const double m = vLo + (vHi - vLo) * frac;
-                c.autoNoise[(size_t) b] = m * m * PERCENTILE_TO_POWER;
+                // First audio: start the estimate from this frame so denoising begins at once.
+                // A single periodogram is far too noisy to take minima of, so start from a
+                // local average across neighbouring bins.
+                for (int b = 0; b < NUM_BINS; ++b)
+                {
+                    const int lo = std::max (0, b - 4), hi = std::min (NUM_BINS - 1, b + 4);
+                    double sum = 0.0;
+                    for (int k = lo; k <= hi; ++k)
+                        sum += c.power[(size_t) k];
+                    c.smoothedPower[(size_t) b] = sum / (hi - lo + 1);
+                }
+                for (auto& m : c.subwindowMin)
+                    m.fill (HUGE_VAL);
+                c.currentMin = c.smoothedPower;
+                c.started = true;
+            }
+
+            for (int b = 0; b < NUM_BINS; ++b)
+            {
+                double& s = c.smoothedPower[(size_t) b];
+                s = a * s + (1.0 - a) * c.power[(size_t) b];
+                c.currentMin[(size_t) b] = std::min (c.currentMin[(size_t) b], s);
+
+                double m = c.currentMin[(size_t) b];
+                for (const auto& sub : c.subwindowMin)
+                    m = std::min (m, sub[(size_t) b]);
+                c.rawNoise[(size_t) b] = m * minBias;
+            }
+
+            if (subwindowDone)
+            {
+                c.subwindowMin[(size_t) c.subwindowWrite] = c.currentMin;
+                c.subwindowWrite = (c.subwindowWrite + 1) % NUM_SUBWINDOWS;
+                c.currentMin.fill (HUGE_VAL);
+                for (int b = 0; b < NUM_BINS; ++b)
+                    c.currentMin[(size_t) b] = c.smoothedPower[(size_t) b];
             }
         }
 
-        floorSlice = (floorSlice + 1) % FLOOR_UPDATE_FRAMES;
+        // Across-frequency median, a quarter of the bins per frame (all of them while starting).
+        const int binsPerSlice = (NUM_BINS + MEDIAN_SLICES - 1) / MEDIAN_SLICES;
+        for (int ch = 0; ch < numChannels; ++ch)
+        {
+            auto& c = channels[(size_t) ch];
+            if (! c.started || c.framesSinceSilence < FRAME_SIZE / HOP_SIZE)
+                continue;
+            const bool all = ! c.medianReady;
+            const int first = all ? 0 : medianSlice * binsPerSlice;
+            const int last = all ? NUM_BINS : std::min (NUM_BINS, first + binsPerSlice);
+            for (int b = first; b < last; ++b)
+            {
+                if (tuning.noiseMedianOctaves <= 0.0 || b == 0)
+                {
+                    c.autoNoise[(size_t) b] = c.rawNoise[(size_t) b];
+                    continue;
+                }
+                const int lo = medianLo[(size_t) b], hi = medianHi[(size_t) b];
+                const int count = hi - lo + 1;
+                std::copy (c.rawNoise.begin() + lo, c.rawNoise.begin() + hi + 1, medianScratch.begin());
+                const int k = std::clamp ((int) std::lround (tuning.noiseFreqPercentile / 100.0 * (count - 1)), 0, count - 1);
+                std::nth_element (medianScratch.begin(), medianScratch.begin() + k, medianScratch.begin() + count);
+                // Never raises a bin above its own minimum-statistics value.
+                c.autoNoise[(size_t) b] = std::min (c.rawNoise[(size_t) b], medianScratch[(size_t) k]);
+            }
+            c.medianReady = true;
+
+            if (tuning.maxTiltDbPerOctave >= 0.0 && refHi > refLo)
+            {
+                const int count = refHi - refLo + 1;
+                std::copy (c.autoNoise.begin() + refLo, c.autoNoise.begin() + refHi + 1, medianScratch.begin());
+                std::nth_element (medianScratch.begin(), medianScratch.begin() + count / 2, medianScratch.begin() + count);
+                const double reference = medianScratch[(size_t) (count / 2)];
+                for (int b = 1; b < refLo; ++b)
+                    c.cappedNoise[(size_t) b] = std::min (c.autoNoise[(size_t) b], reference * tiltCap[(size_t) b]);
+                std::copy (c.autoNoise.begin() + refLo, c.autoNoise.end(), c.cappedNoise.begin() + refLo);
+                c.cappedNoise[0] = c.cappedNoise[1];
+            }
+            else
+            {
+                c.cappedNoise = c.autoNoise;
+            }
+        }
+        medianSlice = (medianSlice + 1) % MEDIAN_SLICES;
     }
 
     /** While learning, averages each bin's power; the profile is committed when learning stops. */
@@ -534,15 +696,22 @@ private:
         analysis.hasThreshold = noise != nullptr;
     }
 
+    static constexpr int MEDIAN_SLICES = 4;
+
     FFT fft;
     Params params;
     double sampleRate = 48000.0;
     int numChannels = 2;
     std::vector<double> window;
     std::array<Channel, MAX_CHANNELS> channels;
-    std::array<double, NUM_BINS> bandPos {}, rawGain {}, smoothedGain {}, finalGain {};
-    int hopCount = 0, decimationCounter = 0, floorSlice = 0;
-    int historyCapacity = 16, minHistory = 4, minLearnFrames = 4;
+    std::array<double, NUM_BINS> bandPos {}, rawGain {}, smoothedGain {}, finalGain {}, maskThreshold {}, meanNoise {}, cleanEstimate {};
+    std::array<int, NUM_BINS> barkOf {}, medianLo {}, medianHi {};
+    std::array<int, NUM_BARK_BANDS> barkBins {};
+    std::array<std::array<double, NUM_BARK_BANDS>, NUM_BARK_BANDS> spreading {};
+    std::array<double, NUM_BINS> medianScratch {}, tiltCap {};
+    int refLo = 1, refHi = 1;
+    double minBias = 3.37;
+    int hopCount = 0, subWindowFrames = 1, subwindowCounter = 0, medianSlice = 0, minLearnFrames = 4;
     double windowEnergy = FRAME_SIZE * 0.375; // sum of the squared Hann window
     const double silenceMeanSquare = std::pow (10.0, SILENCE_RMS_DB / 10.0);
 

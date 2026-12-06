@@ -161,12 +161,12 @@ int main()
     {
         mcd::Params p;
         p.reductionDb = 30.0;
-        p.bandAmount = { 0, 0, 0, 0, 0, 100, 100, 100 };
+        p.bandAmount = { 0, 0, 0, 0, 0, 0, 0, 100, 100, 100 }; // 8k, 12k, 16k only
         auto y = run (mix, sr, p);
         const double lowIn = bandPower (mix[0], g0, g1, sr, 80, 300), lowOut = bandPower (y[0], g0 + L, g1 + L, sr, 80, 300);
         const double hiIn = bandPower (mix[0], g0, g1, sr, 8000, 20000), hiOut = bandPower (y[0], g0 + L, g1 + L, sr, 8000, 20000);
         const double lowDb = 10.0 * std::log10 (lowIn / lowOut), hiDb = 10.0 * std::log10 (hiIn / hiOut);
-        std::printf ("      bands 6-8 only: 80-300 Hz -%.1f dB, 8-20 kHz -%.1f dB\n", lowDb, hiDb);
+        std::printf ("      8k/12k/16k bands only: 80-300 Hz -%.1f dB, 8-20 kHz -%.1f dB\n", lowDb, hiDb);
         check (lowDb < 1.0, "bands set to 0% leave their noise alone");
         check (hiDb > 20.0, "bands set to 100% reduce their noise");
     }

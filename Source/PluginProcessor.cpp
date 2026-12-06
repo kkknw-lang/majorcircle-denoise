@@ -33,11 +33,11 @@ juce::AudioProcessorValueTreeState::ParameterLayout DenoiseProcessor::createLayo
     layout.add (std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { "threshold", 2 }, "Threshold",
                                                              Range (-10.0f, 20.0f, 0.1f), 3.0f, db));
     layout.add (std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { "reduction", 2 }, "Reduction",
-                                                             Range (0.0f, 60.0f, 0.1f), 20.0f, db));
+                                                             Range (0.0f, 60.0f, 0.1f), 30.0f, db));
     layout.add (std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { "smoothing", 2 }, "Smoothing",
                                                              Range (0.0f, 100.0f, 1.0f), 50.0f, percent));
     for (int b = 0; b < mcd::NUM_BANDS; ++b)
-        layout.add (std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { bandParamId (b), 2 },
+        layout.add (std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { bandParamId (b), 3 },
                                                                  "Band " + bandName (b) + " Hz",
                                                                  Range (0.0f, 100.0f, 1.0f), 100.0f, percent));
     layout.add (std::make_unique<juce::AudioParameterChoice> (juce::ParameterID { "mode", 2 }, "Noise Profile",
